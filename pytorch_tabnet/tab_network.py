@@ -278,16 +278,29 @@ class TabNetDecoder(torch.nn.Module):
             )
             self.feat_transformers.append(transformer)
 
-        self.reconstruction_layer = Linear(n_d, self.input_dim, bias=False)
-        initialize_non_glu(self.reconstruction_layer, n_d, self.input_dim)
+        # self.reconstruction_layer = Linear(n_d, self.input_dim, bias=False)
+
+        self.reconstruction_layers = torch.nn.ModuleList(modules=[
+            Linear(n_d, self.input_dim, bias=False)
+            for _ in [0.5]
+        ])
+
+
+        # initialize_non_glu(self.reconstruction_layer, n_d, self.input_dim)
+        for layer in self.reconstruction_layers:
+            initialize_non_glu(layer, n_d, self.input_dim)
 
     def forward(self, steps_output):
         res = 0
         for step_nb, step_output in enumerate(steps_output):
             x = self.feat_transformers[step_nb](step_output)
             res = torch.add(res, x)
-        res = self.reconstruction_layer(res)
-        return res
+        # res = self.reconstruction_layer(res)
+
+        return torch.stack(tensors=[
+            layer(res)   # shape: (batch, features)
+            for layer in self.reconstruction_layers
+        ], dim=1)  # shape: (batch, quantiles, features)
 
 
 class TabNetPretraining(torch.nn.Module):

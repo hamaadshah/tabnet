@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 from torch.utils.data import DataLoader
+from typeguard import typechecked
 from pytorch_tabnet import tab_network
 from pytorch_tabnet.utils import (
     create_explain_matrix,
@@ -27,12 +28,16 @@ import scipy
 class TabNetPretrainer(TabModel):
     def __post_init__(self):
         super(TabNetPretrainer, self).__post_init__()
-        self._task = 'unsupervised'
+        self._task = "unsupervised"
         self._default_loss = UnsupervisedLoss
-        self._default_metric = 'unsup_loss_numpy'
+        self._default_metrics = ["unsup_loss_numpy", "amended_unsup_loss_numpy"]
 
     def prepare_target(self, y):
         return y
+
+    def set_global_stds(self, global_stds):
+        self.global_stds = global_stds
+        return
 
     def compute_loss(self, output, embedded_x, obf_vars):
         return self.loss_fn(output, embedded_x, obf_vars)
@@ -61,7 +66,7 @@ class TabNetPretrainer(TabModel):
         drop_last=True,
         callbacks=None,
         pin_memory=True,
-        warm_start=False
+        warm_start=False,
     ):
         """Train a neural network stored in self.network
         Using train_dataloader for training data and
@@ -130,9 +135,7 @@ class TabNetPretrainer(TabModel):
 
         # Validate and reformat eval set depending on training data
         eval_names = validate_eval_set(eval_set, eval_name, X_train)
-        train_dataloader, valid_dataloaders = self._construct_loaders(
-            X_train, eval_set
-        )
+        train_dataloader, valid_dataloaders = self._construct_loaders(X_train, eval_set)
 
         if not hasattr(self, "network") or not warm_start:
             # model has never been fitted before of warm_start is False
@@ -148,7 +151,6 @@ class TabNetPretrainer(TabModel):
 
         # Training loop over epochs
         for epoch_idx in range(self.max_epochs):
-
             # Call method on_epoch_begin for all callbacks
             self._callback_container.on_epoch_begin(epoch_idx)
 
@@ -172,7 +174,7 @@ class TabNetPretrainer(TabModel):
 
     def _set_network(self):
         """Setup the network and explain matrix."""
-        if not hasattr(self, 'pretraining_ratio'):
+        if not hasattr(self, "pretraining_ratio"):
             self.pretraining_ratio = 0.5
         torch.manual_seed(self.seed)
 
@@ -221,7 +223,7 @@ class TabNetPretrainer(TabModel):
             List of eval set names.
 
         """
-        metrics = [self._default_metric]
+        metrics = [*self._default_metrics]
 
         metrics = check_metrics(metrics)
         # Set metric container for each sets
@@ -348,17 +350,23 @@ class TabNetPretrainer(TabModel):
         list_embedded_x = []
         list_obfuscation = []
         # Main loop
-        for batch_idx, X in enumerate(loader):
-            output, embedded_x, obf_vars = self._predict_batch(X)
-            list_output.append(output.cpu().detach().numpy())
-            list_embedded_x.append(embedded_x.cpu().detach().numpy())
-            list_obfuscation.append(obf_vars.cpu().detach().numpy())
+        with torch.no_grad():
+            for batch_idx, X in enumerate(loader):
+                output, embedded_x, obf_vars = self._predict_batch(X)
+                list_output.append(output[:, 0, :].cpu().detach().numpy())
+                list_embedded_x.append(embedded_x.cpu().detach().numpy())
+                list_obfuscation.append(obf_vars.cpu().detach().numpy())
 
-        output, embedded_x, obf_vars = self.stack_batches(list_output,
-                                                          list_embedded_x,
-                                                          list_obfuscation)
+        output, embedded_x, obf_vars = self.stack_batches(
+            list_output, list_embedded_x, list_obfuscation
+        )
 
-        metrics_logs = self._metric_container_dict[name](output, embedded_x, obf_vars)
+        metrics_logs = self._metric_container_dict[name](
+            y_pred=output,
+            embedded_x=embedded_x,
+            obf_vars=obf_vars,
+            global_stds=self.global_stds,
+        )
         self.network.train()
         self.history.epoch_metrics.update(metrics_logs)
         return
@@ -380,10 +388,49 @@ class TabNetPretrainer(TabModel):
         X = X.to(self.device).float()
         return self.network(X)
 
-    def stack_batches(self, list_output, list_embedded_x, list_obfuscation):
-        output = np.vstack(list_output)
-        embedded_x = np.vstack(list_embedded_x)
-        obf_vars = np.vstack(list_obfuscation)
+    @typechecked
+    def stack_batches(
+        self,
+        list_output: list[np.ndarray],
+        list_embedded_x: list[np.ndarray],
+        list_obfuscation: list[np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Stack batches of numpy arrays vertically.
+
+        This method combines multiple batches of output data, embedded features, and obfuscation masks
+        into single arrays by vertically stacking them.
+
+        Parameters
+        ----------
+        list_output : list[np.ndarray]
+            List of output arrays to be stacked. Each array represents output from a batch.
+        list_embedded_x : list[np.ndarray]
+            List of embedded feature arrays to be stacked. Each array contains embedded representations
+            from a batch.
+        list_obfuscation : list[np.ndarray]
+            List of obfuscation mask arrays to be stacked. Each array contains obfuscation indicators
+            for features in a batch.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray, np.ndarray]
+            A tuple containing three stacked arrays:
+            - output : np.ndarray
+                Vertically stacked output array from all batches.
+            - embedded_x : np.ndarray
+                Vertically stacked embedded features array from all batches.
+            - obf_vars : np.ndarray
+                Vertically stacked obfuscation masks array from all batches.
+
+        Notes
+        -----
+        This method is useful for consolidating predictions and features across multiple mini-batches
+        during pretraining evaluation.
+        """
+        output = np.vstack(tup=list_output)
+        embedded_x = np.vstack(tup=list_embedded_x)
+        obf_vars = np.vstack(tup=list_obfuscation)
         return output, embedded_x, obf_vars
 
     def predict(self, X):
@@ -417,12 +464,13 @@ class TabNetPretrainer(TabModel):
 
         results = []
         embedded_res = []
-        for batch_nb, data in enumerate(dataloader):
-            data = data.to(self.device).float()
-            output, embeded_x, _ = self.network(data)
-            predictions = output.cpu().detach().numpy()
-            results.append(predictions)
-            embedded_res.append(embeded_x.cpu().detach().numpy())
+        with torch.no_grad():
+            for batch_nb, data in enumerate(dataloader):
+                data = data.to(self.device).float()
+                output, embeded_x, _ = self.network(data)
+                predictions = output[:, 0, :].cpu().detach().numpy()
+                results.append(predictions)
+                embedded_res.append(embeded_x.cpu().detach().numpy())
         res_output = np.vstack(results)
         embedded_inputs = np.vstack(embedded_res)
         return res_output, embedded_inputs

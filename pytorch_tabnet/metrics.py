@@ -13,6 +13,109 @@ from sklearn.metrics import (
 import torch
 
 
+def focal_loss(
+    y_pred: torch.Tensor,  # type hint for input tensor `y_pred`
+    embedded_x: torch.Tensor,  # type hint for input tensor `embedded_x`
+    obf_vars: torch.Tensor,  # type hint for input tensor `obf_vars`
+    global_stds: torch.Tensor,  # type hint for input tensor `global_stds`
+    eps: float = 1e-9,  # type hint for float `eps`
+    quantiles: List[float] = [
+        0.5,
+    ],  # type hint for list of floats
+    gamma: float = 2.0,  # type hint for float `gamma`
+    alpha: float = 1.0,  # type hint for float `alpha`
+    lambda_penalty: float = 1.0,  # type hint for float `lambda_penalty`
+) -> torch.Tensor:  # type hint for return value (tensor)
+    def focal_quantile_loss(
+        embedded_x: torch.Tensor,
+        y_pred: torch.Tensor,
+        obf_vars: torch.Tensor,  # type hint for input tensor `obf_vars`
+        quantile: float,
+        gamma: float,
+        alpha: float,
+        global_stds: torch.Tensor,
+        eps: float = 1e-9,
+    ) -> torch.Tensor:  # type hints for function parameters and return value
+        error = (embedded_x - y_pred) * obf_vars
+        loss = torch.where(
+            condition=error >= 0,
+            input=quantile * error,
+            other=(1 - quantile) * error,
+        )
+        loss = loss / global_stds
+        # loss = loss / torch.mean(
+        #     input=torch.abs(
+        #         input=embedded_x - torch.quantile(input=embedded_x, q=quantile)
+        #     ),
+        #     dim=0,
+        # )
+        mod_factor = (1 - torch.exp(input=-torch.abs(input=error))) ** gamma
+        loss = alpha * mod_factor * loss
+        nb_reconstructed_variables = torch.sum(input=obf_vars, dim=1)
+        loss = loss.sum(dim=1) / (nb_reconstructed_variables + eps)
+
+        return loss
+
+    crossing_diff = torch.clamp(input=y_pred[:, :-1, :] - y_pred[:, 1:, :], min=0)
+    penalty = torch.mean(input=torch.sum(input=crossing_diff, dim=1))
+
+    # losses = torch.zeros(size=(len(quantiles),), device=embedded_x.device)
+    loss = torch.tensor(data=0.0, device=embedded_x.device)
+    for i, quantile in enumerate(iterable=quantiles):
+        loss += torch.mean(
+            input=focal_quantile_loss(
+                embedded_x=embedded_x,
+                y_pred=y_pred[:, i, :],
+                obf_vars=obf_vars,
+                global_stds=global_stds,
+                quantile=quantile,
+                gamma=gamma,
+                alpha=alpha,
+                eps=eps,
+            )
+        )
+
+    return loss + (lambda_penalty * penalty)
+
+
+def AmendedUnsupervisedLoss(y_pred, embedded_x, obf_vars, global_stds, eps=1e-9):
+    """
+    Implements unsupervised loss function.
+    This differs from orginal paper as it's scaled to be batch size independent
+    and number of features reconstructed independent (by taking the mean)
+
+    Parameters
+    ----------
+    y_pred : torch.Tensor or np.array
+        Reconstructed prediction (with embeddings)
+    embedded_x : torch.Tensor
+        Original input embedded by network
+    obf_vars : torch.Tensor
+        Binary mask for obfuscated variables.
+        1 means the variable was obfuscated so reconstruction is based on this.
+    eps : float
+        A small floating point to avoid ZeroDivisionError
+        This can happen in degenerated case when a feature has only one value
+
+    Returns
+    -------
+    loss : torch float
+        Unsupervised loss, average value over batch samples.
+    """
+    errors = y_pred - embedded_x
+    # reconstruction_errors = torch.abs(input=torch.mul(errors, obf_vars))
+    reconstruction_errors = torch.mul(errors, obf_vars) ** 2
+    features_loss = torch.matmul(reconstruction_errors, 1 / global_stds)
+
+    # compute the number of obfuscated variables to reconstruct
+    nb_reconstructed_variables = torch.sum(obf_vars, dim=1)
+    # take the mean of the reconstructed variable errors
+    features_loss = features_loss / (nb_reconstructed_variables + eps)
+    # here we take the mean per batch, contrary to the paper
+    loss = torch.mean(features_loss)
+    return loss
+
+
 def UnsupervisedLoss(y_pred, embedded_x, obf_vars, eps=1e-9):
     """
     Implements unsupervised loss function.
@@ -39,11 +142,13 @@ def UnsupervisedLoss(y_pred, embedded_x, obf_vars, eps=1e-9):
     """
     errors = y_pred - embedded_x
     reconstruction_errors = torch.mul(errors, obf_vars) ** 2
+
     batch_means = torch.mean(embedded_x, dim=0)
     batch_means[batch_means == 0] = 1
 
     batch_stds = torch.std(embedded_x, dim=0) ** 2
     batch_stds[batch_stds == 0] = batch_means[batch_stds == 0]
+
     features_loss = torch.matmul(reconstruction_errors, 1 / batch_stds)
     # compute the number of obfuscated variables to reconstruct
     nb_reconstructed_variables = torch.sum(obf_vars, dim=1)
@@ -54,7 +159,7 @@ def UnsupervisedLoss(y_pred, embedded_x, obf_vars, eps=1e-9):
     return loss
 
 
-def UnsupervisedLossNumpy(y_pred, embedded_x, obf_vars, eps=1e-9):
+def UnsupervisedLossNumpy(y_pred, embedded_x, obf_vars, eps=1e-9, *args, **kwargs):
     errors = y_pred - embedded_x
     reconstruction_errors = np.multiply(errors, obf_vars) ** 2
     batch_means = np.mean(embedded_x, axis=0)
@@ -63,6 +168,23 @@ def UnsupervisedLossNumpy(y_pred, embedded_x, obf_vars, eps=1e-9):
     batch_stds = np.std(embedded_x, axis=0, ddof=1) ** 2
     batch_stds = np.where(batch_stds == 0, batch_means, batch_stds)
     features_loss = np.matmul(reconstruction_errors, 1 / batch_stds)
+    # compute the number of obfuscated variables to reconstruct
+    nb_reconstructed_variables = np.sum(obf_vars, axis=1)
+    # take the mean of the reconstructed variable errors
+    features_loss = features_loss / (nb_reconstructed_variables + eps)
+    # here we take the mean per batch, contrary to the paper
+    loss = np.mean(features_loss)
+    return loss
+
+
+def AmendedUnsupervisedLossNumpy(
+    y_pred, embedded_x, obf_vars, global_stds, eps=1e-9, *args, **kwargs
+):
+    errors = y_pred - embedded_x
+    # reconstruction_errors = np.abs(np.multiply(errors, obf_vars))
+    reconstruction_errors = np.multiply(errors, obf_vars) ** 2
+
+    features_loss = np.matmul(reconstruction_errors, 1 / global_stds.cpu().numpy())
     # compute the number of obfuscated variables to reconstruct
     nb_reconstructed_variables = np.sum(obf_vars, axis=1)
     # take the mean of the reconstructed variable errors
@@ -95,7 +217,7 @@ class UnsupMetricContainer:
         self.metrics = Metric.get_metrics_by_names(self.metric_names)
         self.names = [self.prefix + name for name in self.metric_names]
 
-    def __call__(self, y_pred, embedded_x, obf_vars):
+    def __call__(self, y_pred, embedded_x, obf_vars, *args, **kwargs):
         """Compute all metrics and store into a dict.
 
         Parameters
@@ -113,7 +235,7 @@ class UnsupMetricContainer:
         """
         logs = {}
         for metric in self.metrics:
-            res = metric(y_pred, embedded_x, obf_vars)
+            res = metric(y_pred, embedded_x, obf_vars, *args, **kwargs)
             logs[self.prefix + metric._name] = res
         return logs
 
@@ -191,9 +313,9 @@ class Metric:
         available_names = [metric()._name for metric in available_metrics]
         metrics = []
         for name in names:
-            assert (
-                name in available_names
-            ), f"{name} is not available, choose in {available_names}"
+            assert name in available_names, (
+                f"{name} is not available, choose in {available_names}"
+            )
             idx = available_names.index(name)
             metric = available_metrics[idx]()
             metrics.append(metric)
@@ -444,7 +566,7 @@ class UnsupervisedNumpyMetric(Metric):
         self._name = "unsup_loss_numpy"
         self._maximize = False
 
-    def __call__(self, y_pred, embedded_x, obf_vars):
+    def __call__(self, y_pred, embedded_x, obf_vars, *args, **kwargs):
         """
         Compute MSE (Mean Squared Error) of predictions.
 
@@ -463,10 +585,39 @@ class UnsupervisedNumpyMetric(Metric):
         float
             MSE of predictions vs targets.
         """
-        return UnsupervisedLossNumpy(
-            y_pred,
-            embedded_x,
-            obf_vars
+        return UnsupervisedLossNumpy(y_pred, embedded_x, obf_vars, *args, **kwargs)
+
+
+class AmendedUnsupervisedNumpyMetric(Metric):
+    """
+    Unsupervised metric
+    """
+
+    def __init__(self):
+        self._name = "amended_unsup_loss_numpy"
+        self._maximize = False
+
+    def __call__(self, y_pred, embedded_x, obf_vars, *args, **kwargs):
+        """
+        Compute MSE (Mean Squared Error) of predictions.
+
+        Parameters
+        ----------
+        y_pred : torch.Tensor or np.array
+            Reconstructed prediction (with embeddings)
+        embedded_x : torch.Tensor
+            Original input embedded by network
+        obf_vars : torch.Tensor
+            Binary mask for obfuscated variables.
+            1 means the variables was obfuscated so reconstruction is based on this.
+
+        Returns
+        -------
+        float
+            MSE of predictions vs targets.
+        """
+        return AmendedUnsupervisedLossNumpy(
+            y_pred, embedded_x, obf_vars, *args, **kwargs
         )
 
 
